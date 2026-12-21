@@ -120,6 +120,9 @@ cargo run -p agent --release -- \
 - `--scan-subnet <PREFIX>`: MAC収集対象サブネット（デフォルト: `172.20.10`）
 - `--mac-user-csv <PATH>`: `mac,username,grade` の対応CSVファイルパス
   - Manager がバックグラウンドで定期収集し、Webリクエスト時はキャッシュを返す
+- `--llm-router-url <URL>`: LLM ルーター（例: `http://llm-router-host:8000`）のURL
+  - 指定すると、ルーターの使用状況 API（`/usage`、`/usage/users`）を定期取得し、Web UI に LLM の混雑状況と利用者別の使用量を表示する
+  - 未指定なら LLM の表示は出ない
 
 #### Agent オプション
 - `--manager-url <URL>`: マネージャーサーバーの URL（デフォルト: http://localhost:8081）
@@ -210,6 +213,20 @@ GET /api/network/users
 
 - 返却内容は `data.grade_counts`（学年ごとの在席人数/総人数）です
 - MACアドレス一覧はAPIレスポンスに含めません
+
+#### LLM ルーターの使用状況
+```
+GET /api/llm
+```
+
+`--llm-router-url` で取得したルーターの応答（`usage` と、期間別の `users`）をそのまま返します。ルーターに繋がらないときは前回の値と `usage_error` を返します。
+
+#### バージョン情報
+```
+GET /api/version
+```
+
+Manager / 各 Agent / Web UI のバージョンを返します。Web UI は `POST /api/webui/heartbeat` で自身のバージョンを送ります。
 
 ### ヘルスチェック
 ```

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
-use shared::{MetricsReport, SystemMetrics, UserResourceUsage};
+use shared::{AgentInfo, BuildInfo, Component, MetricsReport, SystemMetrics, UserResourceUsage};
 use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{debug, error, info};
@@ -32,8 +32,19 @@ impl From<LogLevel> for LevelFilter {
     }
 }
 
+/// `--version` の表示（例: "0.3.0 (b5836cb)"）
+fn long_version() -> &'static str {
+    Box::leak(
+        match shared::GIT_COMMIT {
+            Some(c) => format!("{} ({c})", env!("CARGO_PKG_VERSION")),
+            None => env!("CARGO_PKG_VERSION").to_string(),
+        }
+        .into_boxed_str(),
+    )
+}
+
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Resource Monitor Agent")]
+#[command(author, version = long_version(), about = "Resource Monitor Agent")]
 struct Args {
     /// マネージャーサーバーのURL
     #[arg(short, long, default_value = "http://localhost:8081")]
@@ -44,7 +55,7 @@ struct Args {
     interval: u64,
 
     /// マシンID（指定しない場合はホスト名を使用）
-    #[arg(short, long)]
+    #[arg(long)]
     machine_id: Option<String>,
 
     /// ログレベル
@@ -141,7 +152,14 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(LevelFilter::from(args.log_level))
         .init();
-    info!("Resource Monitor Agent starting...");
+    let agent_info = AgentInfo {
+        build: BuildInfo::current(Component::Agent),
+    };
+    info!(
+        "Resource Monitor Agent v{} ({}) starting...",
+        agent_info.build.version,
+        agent_info.build.git_commit.as_deref().unwrap_or("unknown")
+    );
 
     let hostname = hostname::get()
         .unwrap_or_default()
@@ -219,7 +237,8 @@ async fn main() -> Result<()> {
             if let Some(metrics) = accumulator.build_averaged_metrics(&machine_id, &hostname) {
                 let report = MetricsReport {
                     metrics: metrics.clone(),
-                    agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                    agent_version: None,
+                    agent: Some(agent_info.clone()),
                 };
 
                 let url = format!("{}/api/metrics/report", &args.manager_url);

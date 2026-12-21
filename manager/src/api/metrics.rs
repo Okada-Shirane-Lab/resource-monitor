@@ -2,7 +2,7 @@ use axum::{
     extract::{State, Json},
     http::StatusCode,
 };
-use shared::{MetricsReport, ApiResponse, AggregatedMetrics};
+use shared::{AgentInfo, AggregatedMetrics, ApiResponse, MetricsReport};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use chrono::Utc;
@@ -20,8 +20,13 @@ pub async fn report(
         report.metrics.hostname, report.metrics.cpu_usage, report.metrics.memory_usage
     );
 
+    // 新エージェントは `agent`、旧エージェントは `agent_version` を送る
+    let agent = report
+        .agent
+        .unwrap_or_else(|| AgentInfo::from_legacy(report.agent_version.as_deref()));
+
     let mut state = state.write().await;
-    state.add_metrics(report.metrics);
+    state.add_metrics(report.metrics, agent);
 
     (
         StatusCode::OK,

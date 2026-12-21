@@ -24,11 +24,92 @@
                 />
             </div>
             <div id="content" class="loading">データを読み込み中...</div>
+            <div id="llm-section" class="network-section llm-scale" hidden>
+                <div class="machine-header">
+                    <div class="machine-name">LLM 利用状況</div>
+                </div>
+                <div id="llm-content" class="network-loading">読み込み中...</div>
+            </div>
             <div class="refresh-info">自動更新: 10秒ごと</div>
+            <div id="version-info" class="version-info"></div>
         </div>
 
+        <script src="/version.js"></script>
         <script>
             let latestMachines = [];
+            let managerBuild = null;
+
+            const CLIENT_ID =
+                sessionStorage.getItem("rm_client_id") ||
+                (() => {
+                    const id = (crypto.randomUUID
+                        ? crypto.randomUUID()
+                        : String(Math.random()).slice(2)
+                    );
+                    sessionStorage.setItem("rm_client_id", id);
+                    return id;
+                })();
+
+            async function sendHeartbeat() {
+                try {
+                    const response = await fetch("/api/webui/heartbeat", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            client_id: CLIENT_ID,
+                            build: {
+                                component: "webui",
+                                version: window.RM_WEBUI_VERSION || "unknown",
+                            },
+                        }),
+                    });
+                    const data = await response.json();
+                    if (data.success && data.data) {
+                        managerBuild = data.data.manager;
+                        renderVersionInfo();
+                        renderMetrics(latestMachines);
+                    }
+                } catch (error) {
+                    // バージョン表示が出ないだけで、他の表示には影響させない
+                }
+            }
+
+            function renderVersionInfo() {
+                const el = document.getElementById("version-info");
+                if (!managerBuild) return;
+                const commit = managerBuild.git_commit
+                    ? ` (${escapeHtml(managerBuild.git_commit)})`
+                    : "";
+                el.innerHTML = `Manager v${escapeHtml(managerBuild.version)}${commit} · Web UI v${escapeHtml(window.RM_WEBUI_VERSION || "unknown")}`;
+            }
+
+            // "0.3.0" 形式の比較。a が b より古ければ true
+            function isOlderVersion(a, b) {
+                const pa = String(a).split(/[.-]/).map(Number);
+                const pb = String(b).split(/[.-]/).map(Number);
+                if (pa.some(Number.isNaN) || pb.some(Number.isNaN)) return false;
+                for (let i = 0; i < 3; i++) {
+                    if ((pa[i] || 0) !== (pb[i] || 0))
+                        return (pa[i] || 0) < (pb[i] || 0);
+                }
+                return false;
+            }
+
+            function renderAgentVersion(machine) {
+                const agent = machine.agent;
+                if (!agent || !agent.build) return "";
+                const version = agent.build.version;
+                const outdated =
+                    managerBuild && isOlderVersion(version, managerBuild.version);
+                const title = outdated
+                    ? `Manager (v${managerBuild.version}) より古いバージョンです`
+                    : "";
+                return `<div class="agent-version${outdated ? " outdated" : ""}" title="${escapeHtml(title)}">agent v${escapeHtml(version)}</div>`;
+            }
+
+            function formatPercent(value) {
+                return `${Number(value).toFixed(1)}%`;
+            }
 
             async function loadMetrics() {
                 try {
@@ -192,6 +273,7 @@
                         <div class="timestamp">
                             更新: ${new Date(machine.timestamp).toLocaleString("ja-JP")}
                         </div>
+                        ${renderAgentVersion(machine)}
                     </div>
                 `;
                 });
@@ -280,12 +362,235 @@
                 return div.innerHTML;
             }
 
+
+            // ---- LLM ルーターの利用状況 ----
+            let llmSnapshot = null;
+            let llmRange = "today";
+            const LLM_RANGES = [
+                ["today", "今日"],
+                ["7d", "一週間"],
+                ["month", "今月"],
+            ];
+            async function loadLlm() {
+                try {
+                    const response = await fetch("/api/llm");
+                    const data = await response.json();
+                    if (data.success && data.data) {
+                        llmSnapshot = data.data;
+                        renderLlm();
+                    }
+                } catch (error) {
+                    // 次の更新で再試行する
+                }
+            }
+
+            function formatTokens(n) {
+                if (n == null) return "-";
+                if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+                if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+                return String(Math.round(n));
+            }
+
+            function formatSeconds(sec) {
+                if (sec == null) return "-";
+                if (sec >= 3600) return (sec / 3600).toFixed(1) + "時間";
+                if (sec >= 60) return (sec / 60).toFixed(1) + "分";
+                return sec.toFixed(0) + "秒";
+            }
+
+            function approx(estimated) {
+                return estimated ? "~" : "";
+            }
+
+            function renderLlmModel(key, model) {
+                const ready = !model.state || model.state === "ready";
+                const tps = model.throughput && model.throughput.decode_tok_s != null
+                    ? `${approx(model.throughput.decode_tok_s_estimated)}${model.throughput.decode_tok_s.toFixed(1)} tok/s`
+                    : null;
+
+                const active = model.active || [];
+                const shown = active.slice(0, 5).map((r) => {
+                    const behalf = r.on_behalf_of ? ` ← ${escapeHtml(r.on_behalf_of)}` : "";
+                    return `<div class="user-card">
+                        <div class="user-row">
+                            <div class="network-user-name">${escapeHtml(r.display_name || r.user || "?")}</div>
+                            <div class="user-stats">
+                                <div class="user-stat-line">
+                                    <span class="user-stat-label">状態:</span>
+                                    <span>${escapeHtml(r.phase || "")} ${formatSeconds(r.elapsed_s)}</span>
+                                </div>
+                                ${r.task ? `<div class="user-stat-line">
+                                    <span class="user-stat-label">タスク:</span>
+                                    <span>${escapeHtml(r.task)}${behalf}</span>
+                                </div>` : ""}
+                            </div>
+                        </div>
+                    </div>`;
+                }).join("");
+                const more = active.length > 5
+                    ? `<div class="memory-details">ほか ${active.length - 5} 件</div>` : "";
+
+                return `<div class="machine-card">
+                    <div class="machine-header">
+                        <div class="machine-title-row">
+                            <div class="machine-name">${escapeHtml(model.label || model.id || key)}</div>
+                            <span class="status ${ready ? "online" : "offline"}">${ready ? "Ready" : escapeHtml(model.state)}</span>
+                        </div>
+                        ${model.id ? `<div class="machine-id">${escapeHtml(model.id)}</div>` : ""}
+                    </div>
+                    <div class="metric">
+                        <div class="metric-label">
+                            <span>同時処理</span>
+                            <span>${model.running ?? "-"} / ${model.capacity ?? "-"}${model.queued ? ` (待ち ${model.queued})` : ""}</span>
+                        </div>
+                    </div>
+                    ${tps ? `<div class="metric">
+                        <div class="metric-label"><span>生成速度</span><span>${tps}</span></div>
+                    </div>` : ""}
+                    ${shown ? `<div class="top-users-section"><div class="top-users-list">${shown}${more}</div></div>` : ""}
+                </div>`;
+            }
+
+            // 計算機のカードの CPU / メモリと同じ構成（metric-label + metric-bar + memory-details）
+            function renderLlmMetric(label, percent, fillClass, details) {
+                return `<div class="metric">
+                    <div class="metric-label">
+                        <span>${escapeHtml(label)}</span>
+                        <span>${percent == null ? "-" : formatPercent(percent)}</span>
+                    </div>
+                    ${percent == null ? "" : `<div class="metric-bar">
+                        <div class="metric-fill ${fillClass}" style="width: ${Math.min(percent, 100)}%"></div>
+                    </div>`}
+                    ${details ? `<div class="memory-details">${details}</div>` : ""}
+                </div>`;
+            }
+
+            function renderLlmHardware(usage) {
+                const parts = [];
+                (usage.gpu || []).forEach((g) => {
+                    const sub = [];
+                    if (g.power_w != null) sub.push(`${g.power_w.toFixed(0)}W`);
+                    if (g.temp_c != null) sub.push(`${g.temp_c}℃`);
+                    parts.push(renderLlmMetric(
+                        g.name || `GPU${g.index}`,
+                        g.util == null ? null : g.util * 100,
+                        "cpu",
+                        sub.join(" · "),
+                    ));
+                    if (g.mem_used_mib != null && g.mem_total_mib) {
+                        parts.push(renderLlmMetric(
+                            "VRAM",
+                            (g.mem_used_mib / g.mem_total_mib) * 100,
+                            "memory",
+                            `${formatBytes(g.mem_used_mib * 1048576)} / ${formatBytes(g.mem_total_mib * 1048576)}`,
+                        ));
+                    }
+                });
+                if (usage.host && usage.host.ram_used_bytes != null && usage.host.ram_total_bytes) {
+                    parts.push(renderLlmMetric(
+                        "メモリ",
+                        (usage.host.ram_used_bytes / usage.host.ram_total_bytes) * 100,
+                        "memory",
+                        `${formatBytes(usage.host.ram_used_bytes)} / ${formatBytes(usage.host.ram_total_bytes)}`,
+                    ));
+                }
+                return parts.length ? `<div class="llm-hardware">${parts.join("")}</div>` : "";
+            }
+
+            function renderLlmUsers() {
+                const data = llmSnapshot.users && llmSnapshot.users[llmRange];
+                const tabs = LLM_RANGES.map(([k, label]) =>
+                    `<button class="status llm-tab${k === llmRange ? " active" : ""}" data-range="${k}">${label}</button>`,
+                ).join("");
+                const head = `<div class="llm-users-head"><div class="llm-tabs">${tabs}</div></div>`;
+                if (!data) return `${head}<div class="network-empty">集計を取得できていません</div>`;
+
+                const users = data.users || [];
+                const rows = users.map((u) => {
+                    const detail = [];
+                    if (u.by_task) detail.push("タスク: " + Object.entries(u.by_task).map(([k, v]) => `${k} ${v}`).join(", "));
+                    if (u.triggered_tasks && u.triggered_tasks.requests)
+                        detail.push(`この人のチャットから発生した裏の処理: ${u.triggered_tasks.requests}件 (orionの分)`);
+                    const share = u.share == null ? 0 : u.share;
+                    const service = u.service ? ' <span class="network-user-grade">サービス</span>' : "";
+                    return `<tr title="${escapeHtml(detail.join("\n"))}">
+                        <td><span class="network-user-name">${escapeHtml(u.display_name || u.user)}</span>${service}</td>
+                        <td>${u.requests ?? 0}</td>
+                        <td>${approx(u.tokens_estimated)}${formatTokens(u.prompt_tokens)}</td>
+                        <td>${approx(u.tokens_estimated)}${formatTokens(u.completion_tokens)}</td>
+                        <td>${formatSeconds(u.slot_seconds)}</td>
+                        <td class="llm-share"><div class="metric-bar"><div class="metric-fill llm" style="width: ${Math.min(share * 100, 100)}%"></div></div><span>${formatPercent(share * 100)}</span></td>
+                    </tr>`;
+                }).join("");
+
+                const notes = [];
+                if (data.unidentified && data.unidentified.requests)
+                    notes.push(`利用者を識別できなかったリクエスト: ${data.unidentified.requests}件`);
+                if (data.rejected && data.rejected.requests)
+                    notes.push(`拒否したリクエスト: ${data.rejected.requests}件`);
+
+                return `${head}
+                    ${users.length ? `<div class="top-users-list"><table class="llm-table">
+                        <thead><tr><th>ユーザー</th><th>件数</th><th>入力</th><th>出力</th><th>占有時間</th><th>割合</th></tr></thead>
+                        <tbody>${rows}</tbody></table></div>` : '<div class="network-empty">この期間の利用はありません</div>'}
+                    ${notes.length ? `<div class="memory-details">${notes.join(" · ")}</div>` : ""}`;
+            }
+
+            function renderLlm() {
+                const section = document.getElementById("llm-section");
+                const container = document.getElementById("llm-content");
+                if (!llmSnapshot || !llmSnapshot.configured) {
+                    section.hidden = true;
+                    return;
+                }
+                section.hidden = false;
+
+                const usage = llmSnapshot.usage;
+                if (!usage) {
+                    container.innerHTML = llmSnapshot.usage_error
+                        ? `<div class="error-message">LLM ルーターから取得できません: ${escapeHtml(llmSnapshot.usage_error)}</div>`
+                        : '<div class="network-loading">読み込み中...</div>';
+                    return;
+                }
+
+                // 取得の遅れを 2 段階で検出する
+                const warnings = [];
+                const fetchedAt = new Date(llmSnapshot.usage_fetched_at);
+                if (llmSnapshot.usage_error || (Date.now() - fetchedAt) / 1000 > 30)
+                    warnings.push(`ルーターに接続できません（最後の取得: ${fetchedAt.toLocaleTimeString("ja-JP")}）${llmSnapshot.usage_error ? ": " + escapeHtml(llmSnapshot.usage_error) : ""}`);
+                else if (usage.collected_at && usage.interval_s &&
+                    Date.now() / 1000 - usage.collected_at > usage.interval_s * 3)
+                    warnings.push("ルーターの集計が止まっています");
+
+                const models = Object.entries(usage.models || {})
+                    .map(([key, model]) => renderLlmModel(key, model)).join("");
+
+                container.className = "";
+                container.innerHTML = `
+                    ${warnings.map((w) => `<div class="error-message">${w}</div>`).join("")}
+                    <div class="llm-models">${models}</div>
+                    ${renderLlmHardware(usage)}
+                    ${renderLlmUsers()}
+                    `;
+            }
+
+            document.getElementById("llm-content").addEventListener("click", (event) => {
+                const button = event.target.closest(".llm-tab");
+                if (!button) return;
+                llmRange = button.dataset.range;
+                renderLlm();
+            });
+
             document
                 .getElementById("filter-input")
                 .addEventListener("input", () => renderMetrics(latestMachines));
 
             loadMetrics();
             loadNetworkUsers();
+            sendHeartbeat();
+            loadLlm();
+            setInterval(sendHeartbeat, 60_000);
+            setInterval(loadLlm, 5_000);
             setInterval(loadMetrics, 10_000);
             setInterval(loadNetworkUsers, 10_000);
         </script>
