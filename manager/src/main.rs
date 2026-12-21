@@ -60,6 +60,10 @@ struct Args {
     /// MACアドレスとユーザー名の対応CSVファイル
     #[arg(long)]
     mac_user_csv: Option<PathBuf>,
+
+    /// LLM ルーターのURL（例: http://llm-router-host:8000）。指定すると使用状況 API を定期取得する
+    #[arg(long)]
+    llm_router_url: Option<String>,
 }
 
 #[tokio::main]
@@ -71,10 +75,23 @@ async fn main() -> Result<()> {
     info!("Resource Monitor Manager starting...");
 
     // アプリケーション状態を初期化
-    let state = Arc::new(RwLock::new(AppState::new(state::NetworkConfig {
-        subnet_prefix: args.scan_subnet.clone(),
-        mac_user_csv: args.mac_user_csv.clone(),
-    })));
+    let llm_router_url = match args.llm_router_url.as_deref() {
+        Some(url) => Some(api::llm::normalize_router_url(url)?),
+        None => None,
+    };
+    let state = Arc::new(RwLock::new(AppState::new(
+        state::NetworkConfig {
+            subnet_prefix: args.scan_subnet.clone(),
+            mac_user_csv: args.mac_user_csv.clone(),
+        },
+        llm_router_url.clone(),
+    )));
+    if llm_router_url.is_some() {
+        let llm_state = state.clone();
+        tokio::spawn(async move {
+            api::llm::run_llm_collector(llm_state).await;
+        });
+    }
     let network_state = state.clone();
     tokio::spawn(async move {
         api::network::run_network_collector(network_state).await;
@@ -89,6 +106,9 @@ async fn main() -> Result<()> {
         .route("/api/machines", get(api::machines::list_machines))
         .route("/api/machines/:machine_id", get(api::machines::get_machine))
         .route("/api/network/users", get(api::network::list_users))
+        .route("/api/llm", get(api::llm::get_llm))
+        .route("/api/version", get(api::version::get_version))
+        .route("/api/webui/heartbeat", post(api::version::webui_heartbeat))
         // ヘルスチェック
         .route("/health", get(api::health::health_check))
         // Web UI の静的ファイル

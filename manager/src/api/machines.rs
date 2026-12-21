@@ -3,7 +3,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use shared::{ApiResponse, SystemMetrics};
+use shared::{ApiResponse, MachineView};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -12,7 +12,7 @@ use crate::state::AppState;
 /// 登録されているマシンの一覧を取得
 pub async fn list_machines(
     State(state): State<Arc<RwLock<AppState>>>,
-) -> Json<ApiResponse<Vec<SystemMetrics>>> {
+) -> Json<ApiResponse<Vec<MachineView>>> {
     let state = state.read().await;
     let machines = state.get_latest_metrics();
     Json(ApiResponse::success(machines))
@@ -22,7 +22,7 @@ pub async fn list_machines(
 pub async fn get_machine(
     State(state): State<Arc<RwLock<AppState>>>,
     Path(machine_id): Path<String>,
-) -> Result<Json<ApiResponse<SystemMetrics>>, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Json<ApiResponse<MachineView>>, (StatusCode, Json<ApiResponse<()>>)> {
     let state = state.read().await;
     match state.get_machine_latest(&machine_id) {
         Some(metrics) => Ok(Json(ApiResponse::success(metrics))),
